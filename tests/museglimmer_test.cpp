@@ -1156,7 +1156,10 @@ TEST(museglimmer_ct_shares_one_activation_pair_between_q_gate_k_and_v_on_i8g) {
         /* The pair is issued once per layer step and all four GEMMs read it. */
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
         auto v = step_checked(b, dec.get(), world - 1, world);
-        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8g"), 32);
+        /* With the fused junctions (8 layers): q's and gate|up's pairs come off the junctions,
+         * 1 + 8 + 7 of them; o_proj's and down's keep their own quantisers. */
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8g"), 16);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "rmsnorm_quant_i8g"), 16);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 56);
     }
 }
@@ -1421,7 +1424,10 @@ TEST(museglimmer_ct_serves_the_w4a8_recipe_grid_symmetric_i4_and_i8) {
         /* A step quantises at every height: the symmetric grid has no decode band. */
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
         auto v = step_checked(b, dec.get(), world - 1, world);
-        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8"), 32);
+        /* With the fused junctions (8 layers): q's and gate|up's pairs come off the junctions,
+         * 1 + 8 + 7 of them; o_proj's and down's keep their own quantisers. */
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8"), 16);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "rmsnorm_quant_i8"), 16);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 56);
     }
 }
