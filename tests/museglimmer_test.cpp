@@ -127,6 +127,10 @@ std::vector<std::string> trunk_decl(int n_layer, int world) {
         const bool glob = l % 4 == 3;                /* is_full_attention(l, 4) at 8 layers */
         for (const std::string& s : layer_ops(!glob, world > 1)) want.push_back(s);
     }
+    /* At more than one rank, the weight reads beside the all-reduces: gate|up's beside the
+     * attention's, the next layer's q beside the feed-forward's (none after the last layer). */
+    if (world > 1)
+        for (int i = 0; i < 2 * n_layer - 1; ++i) want.push_back("prefetch");
     want.push_back("rmsnorm");                       /* the final norm */
     want.push_back("gather_rows");
     want.push_back("logits_gemm");
@@ -134,9 +138,22 @@ std::vector<std::string> trunk_decl(int n_layer, int world) {
     return want;
 }
 
-/* The trunk's ops as ISSUED: kv_store runs before its layer's attention. */
+/* The trunk's ops as ISSUED at decode: kv_store runs before its layer's attention, and each
+ * prefetch just before the all-reduce it hides behind. */
 std::vector<std::string> trunk_step(int n_layer, int world) {
-    std::vector<std::string> want = trunk_decl(n_layer, world);
+    std::vector<std::string> want = { "embed_lookup" };
+    if (world > 1) want.push_back("all_reduce");
+    want.push_back("rmsnorm");
+    for (int l = 0; l < n_layer; ++l) {
+        const bool glob = l % 4 == 3;
+        int ar = 0;
+        for (const std::string& s : layer_ops(!glob, world > 1)) {
+            if (s == "all_reduce" && (ar++ == 0 || l + 1 < n_layer)) want.push_back("prefetch");
+            want.push_back(s);
+        }
+    }
+    for (const char* s : { "rmsnorm", "gather_rows", "logits_gemm", "logit_softcap" })
+        want.push_back(s);
     for (size_t i = 0; i + 1 < want.size(); ++i)
         if (want[i] == "attn_paged" && want[i + 1] == "kv_store")
             std::swap(want[i], want[i + 1]);
