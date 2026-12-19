@@ -6397,6 +6397,10 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
+        /* Muse Glimmer's 32-over-2 heads: the gqa8 body's decode (r4dchain_attn_decode) and the
+         * sliding-window layers (r4dchain_attn_window / r4dchain_merge_window), decode heights */
+        "attn_decode_h128_gqa16_i8", "attn_decode_h128_gqa16_bf16kv",
+        "attn_window_h128_gqa16_i8kv", "attn_window_h128_gqa16_bf16kv",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have

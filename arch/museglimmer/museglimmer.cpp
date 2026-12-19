@@ -950,6 +950,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (MuseTower::present(meta)) out->enc_merge = 4;
+    /* Chained launches: a dense trunk of ~1,440 launches a verify step on two R9700s, the
+     * profile's lane idle ~6 ms of a ~37 ms step. Measured locally (glimmer-chain A/B). */
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
     if (muse_draft_is_dflash2(meta)) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 16);
