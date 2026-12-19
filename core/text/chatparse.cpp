@@ -1067,6 +1067,24 @@ static bool loose_argument(std::string_view s, size_t at, size_t end, std::strin
     return true;
 }
 
+/* A call's name to the request's tool index, -1 where it declares none. A name the request does
+ * not declare that carries a namespace (`ns.fn`) resolves to its last segment where that segment is
+ * declared: Muse Glimmer's template teaches `namespace.function` for namespace tools and the model
+ * sometimes writes it for a plain function too (`calc.calc` for `calc`). An exact match always
+ * wins, so a declared `ns.fn` is never cut. `*out` is the name the call reports. */
+static int resolve_call_name(const std::unordered_map<std::string, size_t>& by_name,
+                             const std::string& nm, std::string* out) {
+    *out = nm;
+    if (auto it = by_name.find(nm); it != by_name.end()) return (int)it->second;
+    const size_t dot = nm.rfind('.');
+    if (dot == std::string::npos || dot + 1 >= nm.size()) return -1;
+    std::string tail = nm.substr(dot + 1);
+    auto it = by_name.find(tail);
+    if (it == by_name.end()) return -1;
+    *out = std::move(tail);
+    return (int)it->second;
+}
+
 /* Read a DSML reply the normal parser missed. Returns true and fills `msg.calls`/`msg.content`
  * when a declared tool call was found. */
 static bool parse_loose_dsml(ReplyMessage& msg, const std::vector<Tool>& tools) {
@@ -2090,9 +2108,8 @@ struct ReplyStream::Impl {
         }
         size_t a = 0;
         while (a < len && is_ws((unsigned char)name[a])) ++a;
-        const std::string nm(trim_trailing_ws(std::string_view(name).substr(a, len - a)));
-        auto it = P.by_name.find(nm);
-        tool = it == P.by_name.end() ? -1 : (int)it->second;
+        std::string nm(trim_trailing_ws(std::string_view(name).substr(a, len - a)));
+        tool = resolve_call_name(P.by_name, std::string(nm), &nm);
         if (tool < 0 && (nm.empty() || nm.find('<') != std::string::npos)) {
             fail_attempt();
             return p + 1;
@@ -3180,13 +3197,14 @@ struct ReplyStream::Impl {
             if (F.name_open) return open_name_byte(p);
             const size_t k = F.ns_core.size();
             if (name.size() >= k && name.compare(name.size() - k, k, F.ns_core) == 0) {
-                const std::string nm = name.substr(0, name.size() - k);
-                auto it = P.by_name.find(nm);
-                tool = it == P.by_name.end() ? -1 : (int)it->second;
+                std::string nm;
+                tool = resolve_call_name(P.by_name, name.substr(0, name.size() - k), &nm);
                 if (tool < 0 && (nm.empty() || nm.find('<') != std::string::npos)) {
                     fail_attempt();
                     return p + 1;
                 }
+                if (tool >= 0 && nm.size() + k != name.size())
+                    name = nm + name.substr(name.size() - k);   /* the namespace dropped */
                 /* The call exists from the moment its opening tag is complete: a reply that ends
                  * right there is a call with no arguments yet. A loose call waits for what
                  * follows the tag. */

@@ -3467,6 +3467,28 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+/* The model writes a plain function as `namespace.function` (`read.read`), the form its template
+ * teaches for namespace tools: the call reports the declared tool, whole and streamed. A name no
+ * segment of which is declared keeps the name it was written with. */
+TEST(a_muse_call_to_a_namespaced_plain_function_reports_the_declared_name) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    for (const char* written : { "read.read", "functions.read" }) {
+        const std::string reply =
+            std::string(" to=self<|message|>Look at it.<|eom|><|start|>assistant to=") + written +
+            "<|message|><atem:function_calls>\n<atem:invoke name=\"" + written + "\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("read"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+        const std::string e = stream_all(*rp, reply);
+        CHECK(e.empty());
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+}
+
 TEST(muse_private_atem_examples_never_become_calls) {
     const auto rp = muse_parser(true);
     REQUIRE(rp);
