@@ -80,7 +80,22 @@ struct Layer {
 
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
     int cs_in = -1, cs_o = -1, cs_mlp = -1, cs_down = -1;
+
+    /* The weight reads beside the decode all-reduces (prefetch_beside, rad_arch.h): gate|up's
+     * leading bytes beside the attention block's reduction, the next layer's q beside the
+     * feed-forward's; 0 where none is declared. */
+    rad_op     op_pf_gu = 0, op_pf_next = 0;
+    rad_weight pf_gu_w = 0, pf_next_w = 0;
 };
+
+/* Prefetch size and the decode heights that take it, as gemma3's (24 MB, 32 rows). Overridable
+ * for measurement: RADIANCE_MG_PREFETCH_MB (0 declares none), RADIANCE_MG_PREFETCH_ROWS. */
+static int64_t mg_env_i(const char* k, int64_t dflt) {
+    const char* e = std::getenv(k);
+    return (e && *e) ? std::strtoll(e, nullptr, 10) : dflt;
+}
+static int64_t mg_prefetch_bytes() { return mg_env_i("RADIANCE_MG_PREFETCH_MB", 24) << 20; }
+static int64_t mg_prefetch_rows()  { return mg_env_i("RADIANCE_MG_PREFETCH_ROWS", 32); }
 
 struct Model {
     Names nm{""};
@@ -672,6 +687,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* ---- the weight reads beside the decode all-reduces, at more than one rank;
+     * --weight-prefetch off declares none. */
+    if (g.world > 1 && !ctx->weight_prefetch_off && mg_prefetch_bytes() > 0 &&
+        rad_op_declared(b, "prefetch")) {
+        for (int64_t l = 0; l < g.n_layer; ++l) {
+            Layer& lay = m.layers[(size_t)l];
+            lay.pf_gu_w  = m.rotated_i8 ? lay.rgu.w : lay.lgu.w;
+            lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, mg_prefetch_bytes());
+            if (l + 1 < g.n_layer) {
+                const Layer& nx = m.layers[(size_t)l + 1];
+                lay.pf_next_w  = m.rotated_i8 ? nx.rq.w : nx.lq.w;
+                lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, mg_prefetch_bytes());
+            }
+        }
+    }
+
     /* ---- the head. The final norm is a plain RMSNorm (wadd 0) that also carries the logits'
      * pre-scale: its output feeds only the head, so mult here is logits * output_multiplier
      * exactly. */
@@ -851,6 +882,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE(c, m.op_embed_norm, brows(m.b_x, batch->n_tok), RAD_NONE, brows(m.b_x, batch->n_tok));
 
     const int64_t T = batch->n_tok;
+    /* Decode and verify steps of up to mg_prefetch_rows() rows take the reads, as gemma3's. */
+    static const int64_t pf_rows = mg_prefetch_rows();
+    const int64_t pf_h = batch->phase == RAD_PHASE_DECODE && T <= pf_rows ? 1 : INT64_MAX;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
@@ -897,6 +931,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (m.rotated_i8) l.ro.step(c, m.a_attn, m.b_h, T);
         else        l.lo.step(c, m.b_attn, m.b_h, T);
+        prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, pf_h);
         if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
         RAD_ISSUE(c, l.op_post, brows(m.b_h, T), RAD_W(l.w_post), brows(m.b_h, T));
         RAD_ISSUE(c, l.op_add,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
@@ -916,6 +951,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.ldown.step(c, m.b_ffn, m.b_h, T);
         }
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
+        prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
         if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
         RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));
         RAD_ISSUE(c, l.op_fadd,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
