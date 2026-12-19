@@ -11,9 +11,14 @@
 // the drafter left the text without it at one and two ranks within a few hundred characters (gqa
 // 8, four ranks, already verified here). A wave holds one query's 16 heads in both launches.
 //
+// Muse Glimmer 1.5 (32 query heads over 2 KV heads as well) verifies DFlash2's block of 15: 16
+// query rows, 256 (query, head) rows, sixteen waves. The decode kernel's LDS is the K/V tile, not
+// the rows, so the sixteen-wave workgroup stages the same tile as the eight-wave one; without it a
+// 16-row verify fell to the prefill kernel, one workgroup a KV head over the whole cache.
+//
 // No head_dim 256 leg (R4D_ATTN_H256 0): nothing in scope is gqa 16 at 256. Page size 16.
 #define R4D_ATTN_GQA  16
-#define G8_MAX_DECODE_ROWS 128
+#define G8_MAX_DECODE_ROWS 256
 #define R4D_ATTN_H128 1
 #define R4D_ATTN_H256 0
 

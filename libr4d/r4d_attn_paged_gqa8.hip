@@ -75,7 +75,8 @@ using std::max;
 #define G8_BLOCK_SIZE 16
 #endif
 /* q_len * gqa a single decode workgroup can hold: q_len <= 8 here. An including unit may raise it
- * to 128 (eight waves): gqa 16 then verifies 7 drafts in the decode kernel, as gqa 8 does. A unit
+ * to 128 (eight waves): gqa 16 then verifies 7 drafts in the decode kernel, as gqa 8 does; or to
+ * 256 (sixteen waves): gqa 16 verifies 15. A unit
  * may also lower it (see the gqa7 unit: 63 rows and 21 warps at gqa 7), so each bound below is a
  * guard the including unit can win; the defaults are the numbers the row table states for gqa 8. */
 #ifndef G8_MAX_DECODE_ROWS
@@ -323,6 +324,10 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
+#if G8_MAX_DECODE_ROWS > 128
+    /* Nine to sixteen waves take sixteen (gqa 16 verifying a block of 15: 256 rows). */
+    else if (nw > 8)  G8_LAUNCH(16, 0);
+#endif
 #if G8_MAX_DECODE_ROWS > 64
     /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
      * stores nothing. */
