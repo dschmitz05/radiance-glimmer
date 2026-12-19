@@ -57,6 +57,46 @@ using MlLinear = G4Linear;
 
 /* One trunk layer. The rope ops exist only where layer_rope_theta says so; the branch is fixed
  * per layer by the model. */
+/* One W4A8 residual junction as one op (libgeneric `rmsnorm_quant_i8`, at quant_act_i8g's grid
+ * `rmsnorm_quant_i8g`): [the branch's post-norm at post_norm_eps, the add into the stream,] the
+ * next block's norm at rms_norm_eps and its int8 quantiser into the next linear's pair. `y`, where
+ * set, also receives the bf16 norm output, for linears that read it (bf16 k and v); it may be the
+ * branch's own buffer, since every row reads its branch before any thread writes the output.
+ * Byte-identical to the unfused chain it replaces. */
+struct MgJunction {
+    rad_op     op = 0;
+    rad_buf    x = 0, res = 0, q8 = 0, s8 = 0, y = 0;
+    rad_weight w = 0, wp = 0;
+
+    int declare(RadBuilder* b, const Geom& g, float post_eps, rad_buf x_, rad_buf res_,
+                rad_weight w_, rad_weight wp_, const MlLinear& into, rad_buf y_) {
+        x = x_; res = res_; w = w_; wp = wp_; q8 = into.q8; s8 = into.s8; y = y_;
+        if (!(into.quant || into.i8g) || into.shared_in || !q8 || !s8 || !w || (wp && !res))
+            return RAD_OK;
+        const char* rq = into.i8g ? "rmsnorm_quant_i8g" : "rmsnorm_quant_i8";
+        if (!rad_op_declared(b, rq)) return RAD_OK;
+        const RadParam p[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                               RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                               RAD_F64("wadd", 1.0), RAD_F64("eps_post", (double)post_eps) };
+        const rad_weight ws[2] = { w, wp };
+        op = rad_decl_op(b, rq, p, (int)(sizeof p / sizeof p[0]), ws, wp ? 2 : 1);
+        if (!op) return RAD_OK;
+        const rad_buf rd[2] = { x, res };
+        rad_op_reads(b, op, rd, res ? 2 : 1);
+        rad_buf wr[4] = { q8, s8 };
+        int nw = 2;
+        if (res) wr[nw++] = res;
+        if (y)   wr[nw++] = y;
+        rad_op_writes(b, op, wr, nw);
+        return RAD_OK;
+    }
+    void step(RadCtx* c, int64_t T) const {
+        RAD_ISSUE_N(c, op, T, brows(x, T), res ? brows(res, T) : RAD_NONE, RAD_W(w),
+                    brows(q8, T), brows(s8, T), y ? brows(y, T) : RAD_NONE,
+                    wp ? RAD_W(wp) : RAD_NONE, RAD_NONE);
+    }
+};
+
 struct Layer {
     int full = 0;      /* full attention (no window, no rope in this family) */
     int rope = 0;      /* carries a rotary (the sliding layers) */
@@ -86,6 +126,10 @@ struct Layer {
      * feed-forward's; 0 where none is declared. */
     rad_op     op_pf_gu = 0, op_pf_next = 0;
     rad_weight pf_gu_w = 0, pf_next_w = 0;
+
+    /* The W4A8 trunk's fused junctions (Model::fuse): attention -> feed-forward, and feed-forward
+     * -> the next layer's attention (none on the last layer). */
+    MgJunction j_am{}, j_ma{};
 };
 
 /* Prefetch size and the decode heights that take it, as gemma3's (24 MB, 32 rows). Overridable
@@ -108,6 +152,11 @@ struct Model {
     int64_t window = 0;   /* sliding_window */
 
     rad_kvgroup kv_win = 0, kv_full = 0;
+
+    /* W4A8 trunk with fused junctions: layer 0's entry norm + quantiser, then every layer's
+     * j_am / j_ma. All or none (RADIANCE_MG_FUSE=0 turns it off). */
+    MgJunction j0{};
+    bool       fuse = false;
 
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
@@ -687,6 +736,37 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* ---- the W4A8 trunk's fused junctions: used only when every one resolves and every linear
+     * a junction feeds reads its int8 pair; q's pair is the norm's, gate (and quantised k, v)
+     * share it, bf16 k and v read the norm output the junction also writes. Not under
+     * calibration, whose taps read the bf16 inputs at their own places. */
+    if (!m.rotated_i8 && g.n_layer > 0 && !m.calib.on && mg_env_i("RADIANCE_MG_FUSE", 1) != 0) {
+        bool ok = true;
+        for (const Layer& lay : m.layers)
+            ok = ok && (lay.lq.quant || lay.lq.i8g) && !lay.lq.shared_in &&
+                 (lay.lgu.quant || lay.lgu.i8g) && !lay.lgu.shared_in;
+        if (ok) {
+            RAD_ARCH_TRY(m.j0.declare(b, g, m.post_eps, m.b_x, 0, m.layers[0].w_norm, 0,
+                                      m.layers[0].lq, m.b_h));
+            ok = m.j0.op != 0;
+            for (int64_t l = 0; ok && l < g.n_layer; ++l) {
+                Layer& lay = m.layers[(size_t)l];
+                RAD_ARCH_TRY(lay.j_am.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_fnorm,
+                                              lay.w_post, lay.lgu, 0));
+                ok = lay.j_am.op != 0;
+                if (ok && l + 1 < g.n_layer) {
+                    const Layer& nx = m.layers[(size_t)l + 1];
+                    RAD_ARCH_TRY(lay.j_ma.declare(b, g, m.post_eps, m.b_h, m.b_x, nx.w_norm,
+                                                  lay.w_fpost, nx.lq, m.b_h));
+                    ok = lay.j_ma.op != 0;
+                }
+            }
+        }
+        m.fuse = ok;
+        rad_note(b, "museglimmer: W4A8 junctions %s", ok ? "fused (one launch a junction)"
+                                                          : "unfused (a junction did not resolve)");
+    }
+
     /* ---- the weight reads beside the decode all-reduces, at more than one rank;
      * --weight-prefetch off declares none. */
     if (g.world > 1 && !ctx->weight_prefetch_off && mg_prefetch_bytes() > 0 &&
@@ -895,10 +975,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
         /* -- attention. An IQ8R layer issues LinearQ's ops over the int8 pairs; a linear that
          * declared a quantiser (op_q) issues it first, over the pair's bf16 plane. */
-        if (l.nq_attn.op) l.nq_attn.step(c, T);
+        if (m.fuse) {
+            if (li == 0) m.j0.step(c, T);   /* later layers': the previous layer's j_ma */
+        } else if (l.nq_attn.op) l.nq_attn.step(c, T);
         else RAD_ISSUE(c, l.op_norm, brows(m.b_x, T), RAD_W(l.w_norm), brows(m.b_h, T));
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (m.rotated_i8) {
+        if (m.fuse) {
+            l.lq.gemm(c, m.b_q, T);
+            l.lgate.step(c, m.b_h, m.b_gate, T);
+            l.lk.step(c, m.b_h, m.b_k, T);
+            l.lv.step(c, m.b_h, m.b_v, T);
+        } else if (m.rotated_i8) {
             l.rq.step(c, m.a_h, m.b_q, T);
             l.rgate.step(c, m.a_h, m.b_gate, T);
             l.rk.step(c, m.a_h, m.b_k, T);
@@ -933,6 +1020,24 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else        l.lo.step(c, m.b_attn, m.b_h, T);
         prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, pf_h);
         if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
+        if (m.fuse) {
+            /* post-norm, add, the feed-forward's norm and gate|up's pair in one launch */
+            l.j_am.step(c, T);
+            l.lgu.gemm(c, m.b_gu, T);
+            RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+            l.ldown.step(c, m.b_ffn, m.b_h, T);
+            prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
+            if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
+            if (l.j_ma.op) {
+                /* post-norm, add, the next layer's norm and q's pair (and the bf16 norm output) */
+                l.j_ma.step(c, T);
+            } else {
+                RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));
+                RAD_ISSUE(c, l.op_fadd,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
+            }
+            m.taps.step(c, m.b_x, T, (int64_t)li, m.g.n_embd);
+            continue;
+        }
         RAD_ISSUE(c, l.op_post, brows(m.b_h, T), RAD_W(l.w_post), brows(m.b_h, T));
         RAD_ISSUE(c, l.op_add,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
 

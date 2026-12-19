@@ -2452,6 +2452,8 @@ extern "C" int rad_kernel_chain(int i) {
         "act_mul_bf16",
         "gelu_mul_quant_i8",
         "gelu_mul_quant_i8g",
+        "rmsnorm_quant_i8",
+        "rmsnorm_quant_i8g",
         "sample_temp_f32",
         "sample_topk_f32",
         "sample_merge_topk_f32",
