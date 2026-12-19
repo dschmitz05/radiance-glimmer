@@ -1046,7 +1046,8 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
         while ((n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
             progress = true;
             for (size_t i = 0; i < n; ++i) {
-                g.think.push(r.sp.reasoning, buf[i].token);
+                if (r.muse.known()) g.muse.push(r.muse, *deps_.tok, buf[i].token);
+                else g.think.push(r.sp.reasoning, buf[i].token);
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
@@ -1145,11 +1146,11 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
 UsageOut Server::usage_of(const OaiRequest& r, const std::vector<Generation>& gens) {
     UsageOut u;
     for (const auto& p : r.prompts) u.prompt += (int64_t)p.tokens.size();
-    if (r.sp.reasoning.known()) u.reasoning = 0;
+    if (r.muse.known() || r.sp.reasoning.known()) u.reasoning = 0;
     for (const auto& g : gens) {
         u.completion += g.sink->n_produced();
         if (g.prompt_index * r.n == g.index) u.cached += g.sink->n_cached();
-        if (u.reasoning >= 0) u.reasoning += g.think.tokens;
+        if (u.reasoning >= 0) u.reasoning += r.muse.known() ? g.muse.tokens : g.think.tokens;
     }
     return u;
 }

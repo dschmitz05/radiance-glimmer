@@ -1986,6 +1986,34 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
 
 /* ================================================================== chat */
 
+void MuseUsage::push(const MuseMarkers& m, const ITokenizer& tok, int32_t id) {
+    // A new start also ends a malformed message missing its EOM.
+    if (id == m.start || id == m.eom || id == m.eot) {
+        if (self && id != m.start) ++tokens;
+        self = false;
+        header = id != m.eot;
+        pending = id == m.start ? 1 : 0;
+        recipient.clear();
+    } else if (self) {
+        ++tokens;
+    } else if (header) {
+        ++pending;
+        if (id == m.message) {
+            // The generation prompt supplies the first assistant prefix. BPE
+            // can fuse the separator space with "to" in either header.
+            std::string_view name(recipient);
+            if (name.substr(0, 9) == "assistant") name.remove_prefix(9);
+            name.remove_prefix(std::min(name.size(), name.find_first_not_of(" \t\r\n")));
+            self = name == "to=self";
+            if (self) tokens += pending;
+            header = false;
+        } else {
+            recipient += tok.token_bytes(id);
+            if (recipient.size() > 32) header = false;
+        }
+    }
+}
+
 /* The reasoning block by token id, and its budget.
  *
  * The render names the markers as text; the engine counts and closes the block by token, so the
@@ -2595,6 +2623,15 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
     RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    if (render.think_open == "to=self<|message|>" &&
+        render.think_close == "<|eom|><|start|>assistant to=user<|message|>" && d.tok) {
+        auto control = [&](const char* marker) -> int32_t {
+            const auto ids = d.tok->encode(marker, false, true);
+            return ids.size() == 1 ? ids.front() : -1;
+        };
+        out->muse = {control("<|start|>"), control("<|message|>"),
+                     control("<|eom|>"), control("<|eot|>")};
+    }
     /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
     out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
                                       out->sp.reasoning.known();

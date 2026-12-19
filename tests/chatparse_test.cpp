@@ -3467,6 +3467,40 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+TEST(muse_private_atem_examples_never_become_calls) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const auto call = [](const std::string& path) {
+        return "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+               "<atem:parameter name=\"path\">" + path + "</atem:parameter>\n"
+               "</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string reasoning = "Example: " + call("private") + " Still thinking.";
+    const std::string start = " to=self<|message|>" + reasoning;
+    const std::string update = "<|eom|><|start|>assistant to=commentary<|message|>Checking.";
+    const std::string read = "<|start|>assistant to=read<|message|>";
+    const std::string tool = "<|eom|>" + read;
+    muse_reads(rp, start, "", reasoning);
+    muse_reads(rp, start + update + "<|eot|>", "Checking.", reasoning);
+    muse_reads(rp, start + "<|eom|><|start|>assistant to=user<|message|>Done.", "Done.", reasoning);
+
+    for (const auto& header : {tool, read, update + tool}) {
+        for (const std::string path : {"private", "public"}) {
+            const std::string reply = start + header + call(path) + "<|eot|>";
+            const ReplyMessage m = reply_parse(*rp, reply);
+            CHECK_EQ(m.reasoning, reasoning);
+            CHECK_EQ(m.content, header == update + tool ? std::string("Checking.") : std::string());
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].arguments, "{\"path\":\"" + path + "\"}");
+            CHECK_EQ(stream_all(*rp, reply), std::string());
+        }
+    }
+    // Identical calls in separate, explicit tool messages are still two calls.
+    const std::string twice = start + tool + call("a") + tool + call("a") + "<|eot|>";
+    CHECK_EQ(reply_parse(*rp, twice).calls.size(), (size_t)2);
+    CHECK_EQ(stream_all(*rp, twice), std::string());
+}
+
 /* Muse Glimmer 1.5 parallel tool calls, direct tool calls without reasoning, and commentary
  * channels: channel headers never leak into content, one-shot or streamed at any cut. */
 TEST(muse_15_parallel_calls_direct_calls_and_commentary_strip_channel_headers) {

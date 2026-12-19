@@ -79,6 +79,21 @@ struct PromptInput {
     int64_t              history_end = 0;
 };
 
+/* Muse may emit multiple self messages. Usage counts each message's generated
+ * framing and body, independently of the sampler's single reasoning budget. */
+struct MuseMarkers {
+    int32_t start = -1, message = -1, eom = -1, eot = -1;
+    bool known() const { return start >= 0 && message >= 0 && eom >= 0 && eot >= 0; }
+};
+
+struct MuseUsage {
+    bool header = true, self = false;
+    int pending = 0;
+    std::string recipient;
+    int64_t tokens = 0;
+    void push(const MuseMarkers& m, const ITokenizer& tok, int32_t id);
+};
+
 struct OaiRequest {
     Endpoint    endpoint = Endpoint::Chat;
     std::string model;
@@ -100,6 +115,7 @@ struct OaiRequest {
 
     int             n = 1;
     SamplingParams  sp;
+    MuseMarkers     muse;
     /* `control_vector`, tri-state: -1 not sent (the deployment's runtime default applies), 0 the
      * stock model, 1 the loaded control vector. A deployment with no vector refuses 1. */
     int             control_vector = -1;

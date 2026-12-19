@@ -31,6 +31,7 @@ struct Server::Generation {
     /* Tracks every delivered token against the reasoning block, for
      * completion_tokens_details.reasoning_tokens. */
     ReasoningCount think;
+    MuseUsage muse;
     Finish      finish = Finish::None;
     bool        closed = false;      /* the server has decided this choice is over */
     size_t      scanned = 0;         /* how far the stop-string scan has reached */

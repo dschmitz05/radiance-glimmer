@@ -2963,7 +2963,14 @@ struct ReplyStream::Impl {
                 return p;
             }
             if (hit == 0) { flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs; }
-            else if (hit > 0 && P.defer && !held_off &&
+            else if (hit > 0 && muse_channels && !think_handoff) {
+                /* ATEM examples inside to=self are reasoning, even if the reply ends
+                 * before a to=user header. Only a tool-channel handoff authorizes
+                 * this break. Never replay a private example as a deferred call. */
+                const auto& marker = d.pattern(hit);
+                think_out(marker.data(), marker.size());
+            }
+            else if (hit > 0 && !muse_channels && P.defer && !held_off &&
                      (F.section_open_core.empty() || section_active ||
                       d.pattern(hit) == F.section_open_core)) {
                 /* Not yet a call: decided by what follows (ThinkHeld). */

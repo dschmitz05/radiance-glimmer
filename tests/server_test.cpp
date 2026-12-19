@@ -2077,6 +2077,55 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
 }
 
+TEST(muse_usage_counts_generated_self_messages_only) {
+    // Each byte in a fake reply is one token, including the fused " to".
+    struct MuseTokenizer : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string& s, bool add, bool special) const override {
+            if (special) {
+                if (s == "<|start|>") return {'S'};
+                if (s == "<|message|>") return {'M'};
+                if (s == "<|eom|>") return {'E'};
+                if (s == "<|eot|>") return {'T'};
+            }
+            return FakeTokenizer::encode(s, add, special);
+        }
+        std::string token_bytes(int32_t id) const override {
+            switch (id) {
+                case 'A': return "assistant";
+                case 'B': return " to";
+                case 'C': return "to";
+                case 'D': return "=self";
+                case 'U': return "=user";
+                case 'P': return "=commentary";
+                case 'W': return "=get_weather";
+                default: return FakeTokenizer::token_bytes(id);
+            }
+        }
+    } tok;
+    Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.tok = &tok; }});
+    f.tmpl.think_open = "to=self<|message|>";
+    f.tmpl.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+    auto check = [&](const std::string& reply, int expected) {
+        f.sched.reply = reply;
+        const json j = chat_json(f, R"({"messages":[{"role":"user","content":"hi"}]})");
+        CHECK_EQ(j["usage"]["completion_tokens"].get<int>(), (int)reply.size());
+        CHECK_EQ(j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(), expected);
+        HttpResponse st = chat_post(f, R"({"messages":[{"role":"user","content":"hi"}],
+                                          "stream":true,"stream_options":{"include_usage":true}})");
+        const auto chunks = parse_sse_ok(drain(st));
+        REQUIRE(chunks.size() >= 2);
+        const json u = json::parse(chunks[chunks.size() - 2]);
+        CHECK_EQ(u["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>(), expected);
+    };
+    check("BDMabcESABUMxyzT", 7);
+    check("CDMabcESABPMxESABWMfooT", 7);
+    check("BDMxESABPMyESABDMzzESABUMaT", 5 + 8);
+    check("BDMxSABWMfooT", 4);  // missing EOM
+    check("BUMxBDMabcT", 0);    // literal header in user text
+    check("BDMabc", 6);         // cut inside reasoning
+    check("BD", 0);             // incomplete opener
+}
+
 /* A reply that starts inside its reasoning block keeps its stop strings for the answer: one written
  * while thinking is text, and the first one after the closer cuts. The scheduler, which cannot
  * tell reasoning from answer, is handed none. A multi-token closer arrives across drains, which

@@ -400,15 +400,18 @@ int serve_main(int argc, char** argv) {
             one["grammar"] = gj;
         }
         Detokenizer dt(vocab, {}, /*render_special=*/false, r.preserved_tokens);
+        server::MuseUsage muse;
         std::vector<std::string> pieces;
         std::string all;
         for (size_t i = 0; i < n; ++i) {
+            if (r.muse.known()) muse.push(r.muse, tok, ids[i]);
             std::string p = dt.push(ids[i]);
             if (!p.empty()) { all += p; pieces.push_back(std::move(p)); }
         }
         std::string tail = dt.flush();
         if (!tail.empty()) { all += tail; pieces.push_back(std::move(tail)); }
         one["decoded"] = all;
+        if (r.muse.known()) one["reasoning_tokens"] = muse.tokens;
 
         /* Non-streaming: the server's assembly (server.cpp, the chat branch). */
         server::ChoiceOut c;
